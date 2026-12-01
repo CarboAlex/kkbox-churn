@@ -1,5 +1,13 @@
 
 
+# TODO
+### Variables de comportement d'écoute des clients (user_logs)
+
+
+# Builds the modeling variables (one row per client) from the cleaned views, using only data up to the
+# cutoff date, and exports them to KKBOX_Data/features_train.parquet.
+
+
 # |-------------------------------------------------------------------------------------------
 # | Data directory
 # |-------------------------------------------------------------------------------------------
@@ -33,12 +41,13 @@ create_clean_views(con)
 # |-------------------------------------------------------------------------------------------
 
 # ---------- Missing values ----------
-con.sql(f"""
-    SELECT COUNT(*) - COUNT(COLUMNS(*))
+con.sql("""
+    SELECT
+        ROUND(AVG((bd IS NULL)::INTEGER), 3)     AS prop_bd_missing,
+        ROUND(AVG((gender IS NULL)::INTEGER), 3) AS prop_gender_missing
     FROM members_clean
-    """) # ~67% de missing dans bd (age) et ~65% dans le genre
-4557382/6769473 # bd
-4429505/6769473 # genre
+    """)   # bd: ~67%, gender: ~65% (all members, not only train clients)
+
 
 # ---------- gender ----------
 # Observation: gender is missing for ~65% of clients. Churn rates are almost identical for female and
@@ -286,229 +295,83 @@ con.sql(f"""
 
 
 # |-------------------------------------------------------------------------------------------
-# | Final dataset: one row per train client
+# | Final dataset: one row per client with at least one transaction before the cutoff
 # |-------------------------------------------------------------------------------------------
 
-# Exploring the missing values left after joinning datasets with variables
-# Il y a 109993 missing (~11% des clients) dans les variables associées aux membres (city, gender_missing et registered_via). Comme ces variables sont déjà catégoriques, ils sont considérés comme "missing" (une catégorie "missing" est ajoutée lorsque applicable).
-# Il y a entre 2524 et 2533 missing (~0.25% des clients) dans les autres colonnes liées aux transactions.
-con.sql(f"""
-     SELECT COUNT(*) - COUNT(COLUMNS(*))
-     FROM train_clean
-     LEFT JOIN feat_members          USING (msno)
-     LEFT JOIN feat_history          USING (msno)
-     LEFT JOIN feat_past_churns      USING (msno)
-     LEFT JOIN feat_last_transaction USING (msno)
-         """)
+# ---------- Clients without any transaction before the cutoff ----------
+# Observation: 2524 clients (0.26%) have no transaction on or before the cutoff date: all their
+#              transactions are in March 2017 (new clients). They account for all the NULL values in
+#              the last-transaction variables (recency_days, last_plan_days, etc.) after the join.
+#              Their churn rate is 54.7%, vs 8.9% for clients with at least one transaction before
+#              the cutoff.
+# Decision:    these clients are removed; the model covers clients with at least one transaction
+#              on or before the cutoff date.
+# Rationale:   no transaction variable can be observed for them at the cutoff date, and using their March
+#              transactions would leak information from after the cutoff. The only information available
+#              is the absence of history, which is captured by the churn rate of this group (54.7%): for
+#              prediction, such clients would be given this rate.
 
-# Qui sont les clients avec cumulative_days = NULL, pour aider à prendre la décision sur que faire avec ces missing. 
-con.sql(f"""
-    WITH tabl_a AS(
-        SELECT t.msno
-        FROM train_clean AS t
-        LEFT JOIN feat_history          USING (msno)
-        LEFT JOIN feat_past_churns      USING (msno)
-        LEFT JOIN feat_last_transaction USING (msno)
-        WHERE cumulative_days IS NULL OR median_plan_days IS NULL OR prop_auto_renew IS NULL OR n_cancels IS NULL OR n_free_plans IS NULL OR n_past_churns IS NULL OR recency_days IS NULL OR last_plan_days IS NULL OR last_auto_renew IS NULL OR last_is_cancel IS NULL OR last_free_plan IS NULL OR last_unpaid_plan IS NULL
-    )
-    SELECT *
-    FROM tabl_a
-    INNER JOIN transactions_clean USING (msno)
-         """)
-
-# rendu ici, mais attention :
-### Il y a des informations tres pertinentes après les RENDU ICI, comme la combinaison des variables pour faire le jeu final. 
-### Dans tout ça, je suis en train d'explorer pour comprendre qui sont les individus qui ont encore des NULL après avoir combiné les données, et ensuite pouvoir prendre de meilleures décision quant à la manière de gérer ces NULL
-### Ceci est réglé pour les members, mais la requete ci-dessus (sans doute pas complète) sert à savoir à quoi correspondent les clients de transaction avec des NULL. Est-ce que ce sont de nouveaux clients ou quoi? 
-
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-# RENDU ICI ##################################################################################################################
-
-
-
-
-# Construction du jeu de données
-con.sql(f"""
+# Churn rate of clients with and without transactions before the cutoff
+con.sql("""
     SELECT
-        t.msno,
-        t.is_churn,
+        t.msno IN (SELECT msno FROM feat_last_transaction) AS has_tx_before_cutoff,
+        COUNT(*)                                           AS n_clients,
+        ROUND(AVG(t.is_churn), 4)                          AS churn_rate
+    FROM train_clean AS t
+    GROUP BY has_tx_before_cutoff
+        """)
 
-        -- members (clients absent from members but present in the train set are treated as missing)
-        COALESCE(m.city, 'missing')           AS city,
-        COALESCE(m.gender_missing, 1)         AS gender_missing,
-        COALESCE(m.registered_via, 'missing') AS registered_via,
+# ---------- Remaining NULL values in transaction variables ----------
+# Observation: after removing new clients, 9 clients still have cumulative_days = NULL, all examined
+#              individually: 4 have only cancellations before the cutoff, 5 have only 2015 transactions
+#              with payment_plan_days not recorded (NULL). For the same reason, median_plan_days is NULL
+#              for 2 clients and last_plan_days for 6.
+# Decision:    cumulative_days = 0 and n_past_churns = 0 for clients with only cancellations; other NULL
+#              values are kept and imputed with the median at modeling (median computed on the training
+#              data only).
+# Rationale:   with only cancellations, no subscription day was kept and no return after a churn
+#              occurred, so 0 is the true value. For the others, the plan length is unknown, not zero;
+#              these clients represent less than 0.001% of the data.
 
+# Create and export final dataset
+con.sql(f"""
+    COPY (
+        SELECT
+            t.msno,
+            t.is_churn,
 
+            -- members (clients absent from members are treated as missing)
+            COALESCE(m.city, 'missing')           AS city,
+            COALESCE(m.gender_missing, 1)         AS gender_missing,
+            COALESCE(m.registered_via, 'missing') AS registered_via,
 
-    FROM train_clean                AS t
-    LEFT JOIN feat_members          AS m USING (msno)
-    LEFT JOIN feat_history          USING (msno)
-    LEFT JOIN feat_past_churns      USING (msno)
-    LEFT JOIN feat_last_transaction USING (msno)
-    """)
+            -- history
+            CASE WHEN p.msno IS NULL THEN 0 ELSE h.cumulative_days END AS cumulative_days,  -- only cancellations: 0 days kept
+            h.median_plan_days,                                                             -- NULL for 2 clients: imputed at modeling
+            h.prop_auto_renew,
+            h.n_cancels,
+            h.n_free_plans,
+            COALESCE(p.n_past_churns, 0)          AS n_past_churns,                          -- only cancellations: no return after a churn
 
+            -- last transaction
+            l.recency_days,
+            l.last_plan_days,                                                               -- NULL for 6 clients: imputed at modeling
+            l.last_auto_renew,
+            l.last_is_cancel,
+            l.last_free_plan,
+            l.last_unpaid_plan
 
+        FROM train_clean                     AS t
+        LEFT JOIN feat_members               AS m ON t.msno = m.msno
+        LEFT JOIN feat_history               AS h ON t.msno = h.msno
+        LEFT JOIN feat_past_churns           AS p ON t.msno = p.msno
+        LEFT JOIN feat_last_transaction      AS l ON t.msno = l.msno
+        WHERE t.msno IN (SELECT msno FROM feat_last_transaction)   -- new clients removed (see above)
+    ) TO '{data_dir / "features_train.parquet"}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                """)
 
-        -- history (no transaction = nothing counted)
-        COALESCE(h.cumulative_days, 0)        AS cumulative_days,
-        h.median_plan_days,
-        h.prop_auto_renew,
-        COALESCE(h.n_cancels, 0)              AS n_cancels,
-        COALESCE(h.n_free_plans, 0)           AS n_free_plans,
-        COALESCE(p.n_past_churns, 0)          AS n_past_churns,
-
-        -- last transaction (left NULL when there is no transaction before the cutoff)
-        l.recency_days,
-        l.last_plan_days,
-        l.last_auto_renew,
-        l.last_is_cancel,
-        l.last_free_plan,
-        l.last_unpaid_plan
-
-
-# cumulative_days
-# median_plan_days
-# prop_auto_renew
-# n_cancels
-# n_free_plans
-# n_past_churns
-# recency_days
-# last_plan_days
-# last_auto_renew
-# last_is_cancel
-# last_free_plan
-# last_unpaid_plan
-
-# TODO
-### Faire en sorte qu'il n'y a plus de NULL (COALESCE)
-### Vérifier qu'il n'y a plus de NULL
-### Vérifier qu'il n'y a qu'une ligne par client (pas de dupliqués)
-### Exporter le résultat? Ou le gérer ici?
-
-
-con.sql("SELECT * FROM transactions_clean LIMIT 5").df()
-test 
-
-# voir la correlation entre churn et les autres variables, juste pour explorer. 
-
-############
-
-# À vérifier avant la régression logistique :
-#   - corrélation entre median_plan_days et last_plan_days. Si elle est très forte, garder median_plan_days
-#     et remplacer last_plan_days par un indicateur « dernier plan différent du plan habituel ».
-
-
-con.sql("SELECT * FROM train_clean LIMIT 6")
-con.sql("SELECT * FROM members_clean LIMIT 6").df()
-con.sql("SELECT * FROM transactions_clean LIMIT 6").df()
-con.sql("SELECT * FROM user_logs_clean LIMIT 6")
-
-
-##################################################################
-
-# il manque:
-### Variables de comportement d'écoute des clients:
-
-# train_clean, members_clean, transactions_clean, user_logs_clean
-
-
-
-test
-
-# model(is_churn ~ city + bd + gender + registered_via + )
-
-# city = ville
-# bd = age au moment de la premiere registration (j'imagine)
-# gender = genre
-# registered_via = méthode de registration
-
-
-# choses a tester
-### VIF
-### colinearite
-### distribution
-### ...
-
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-
-
-# A FAIRE
-### Commencer à mettre sur github
-### IL FAUDRAIT FAIRE UNE BREVE DESCRIPTION AU DEBUT DES SCRIPTS
-### ENSUITE IL RESTERA A CREER LES VARIABLES
-### A NOTER QU'IL FAUDRA UTILISER LES MEMES FILTES ET LES MEMES VARIABLES DANS LE TRAIN ET LE TEST SET
-
-
-
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-
-con.sql("SELECT * FROM train_clean LIMIT 6")
-con.sql("SELECT * FROM members_clean LIMIT 6").df()
-con.sql("SELECT * FROM transactions_clean LIMIT 6").df()
-con.sql("SELECT * FROM user_logs_clean LIMIT 6")
-
-
-
-
-
-
-
-
-
-
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-######################################################################################################################################
-
-
-
-Écoute (user_logs_clean)
-    Pour chaque fenêtre de 7, 30 et 90 jours avant la date de coupure :
-        nombre de jours actifs ;
-        nombre total de secondes écoutées ;
-        nombre de chansons uniques ;
-        proportion de chansons sautées (num_25 / total des écoutes) ;
-        proportion de chansons écoutées jusqu'au bout (num_100 / total des écoutes) ;
-        diversité (num_unq / total des écoutes) ;
-        variabilité de l'écoute (régulière ou en dents de scie), par exemple l'écart-type des secondes par jour.
-
-    Sans fenêtre :
-        nombre de jours depuis la dernière écoute ;
-        tendance : écoute des 2 dernières semaines divisée par celle des 2 semaines précédentes.
-
-Transactions (transactions_clean)
-    a déjà eu des plans de durées différentes (oui / non) ;
-    nombre total de transactions ;
-    changement de méthode de paiement (oui / non, ou nombre de méthodes différentes).
-
-À considérer, d'après l'exploration
-    Ces variables ne sont pas dans tes notes, mais elles découlent de tes décisions de nettoyage :
-    distinguer les plans gratuits (prix catalogue de 0) des plans payants non payés (prix catalogue positif, montant payé de 0, donc promotion ou paiement échoué) ;
-    jours restants avant l'expiration, à la date de coupure (plafonnés, par exemple à 365, à cause des expirations lointaines) ;
-    la dernière transaction est-elle une annulation (oui / non).
+# Checks: number of rows, one row per client, remaining NULL per column
+df = pd.read_parquet(data_dir / "features_train.parquet")
+len(df)                        # 968,436 clients
+df["msno"].duplicated().sum()  # 0
+df.isna().sum()                # cumulative_days: 5, median_plan_days: 2, last_plan_days: 6

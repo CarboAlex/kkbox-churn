@@ -48,7 +48,7 @@ kkbox-churn/
 - [x] Membership and transaction features
 - [ ] Add a description of variables created in the README
 - [ ] Create a list of needed packages
-- [ ] Handling of missing values in the final dataset
+- [x] Handling of missing values in the final dataset
 - [ ] Listening features (user logs)
 - [ ] Logistic regression (inference and temporal validation)
 - [ ] Gradient boosting
