@@ -74,7 +74,7 @@ gender_count = con.sql(f"""
     LEFT JOIN members_clean AS b
         USING (msno)
     GROUP BY gender
-""").df()
+                        """).df()
 
 # Chi-square test and effect size: female vs male
 gender_count_fm = gender_count.loc[

@@ -1,3 +1,8 @@
+# Temporarily in .gitignore because it's used for testing
+KKBOX_Scripts/05_logistic_regression.py
+
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Data (downloaded from Kaggle; too large for GitHub, see README)
 # ══════════════════════════════════════════════════════════════════════════════
