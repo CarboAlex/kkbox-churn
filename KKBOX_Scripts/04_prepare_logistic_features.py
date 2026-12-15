@@ -26,7 +26,7 @@ from datetime import date
 from scipy.stats import chi2_contingency
 from scipy.stats.contingency import association
 import patsy
-
+import json
 
 # |-------------------------------------------------------------------------------------------
 # | Functions
@@ -846,3 +846,13 @@ MODEL_COLS = ["msno", "is_churn"] + LINEAR_VARS + SPLINE_VARS + CATEGORICAL_VARS
 df_train[MODEL_COLS].to_parquet(data_dir / "model_train.parquet", index=False)
 df_valid[MODEL_COLS].to_parquet(data_dir / "model_valid.parquet", index=False)
 
+# Export of the variable lists, so that the modelling script uses exactly the same ones
+model_vars = {
+    "linear":      LINEAR_VARS,
+    "log":         LOG_VARS,
+    "spline":      SPLINE_VARS,
+    "categorical": CATEGORICAL_VARS,
+    "binary":      BINARY_VARS,
+}
+with open(data_dir / "model_vars.json", "w") as f:
+    json.dump(model_vars, f, indent=4)
